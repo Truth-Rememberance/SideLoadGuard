@@ -42,6 +42,7 @@ def main(argv: list[str] | None = None) -> int:
             "permissions": {"requested": [], "dangerous": []},
             "components": {
                 "has_launcher_activity": False, "has_accessibility_service": False,
+                "has_notification_listener": False,
                 "has_device_admin": False, "has_sms_receiver": False,
                 "requests_install_packages": False, "requests_overlay": False,
                 "embedded_apk_or_dex": False, "dynamic_code_loading": False,

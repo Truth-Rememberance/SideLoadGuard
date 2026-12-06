@@ -127,6 +127,20 @@ def test_unexpected_analysis_exception_uses_analysis_error(tmp_path, monkeypatch
     assert record["certificate"]["signed"] is True
 
 
+def test_intake_limit_warning_is_preserved_in_findings_record(tmp_path, monkeypatch):
+    path = tmp_path / "synthetic-entry-limit.apk"
+    make_apk_like(path, "invalid.example.synthetic")
+    monkeypatch.setitem(intake_module.INTAKE_LIMITS, "max_entry_count", 1)
+
+    record = analyze_apk(path, JOB_ID, claimed_filename="private-name.apk")
+
+    Draft202012Validator(SCHEMA).validate(record)
+    assert record["analysis_status"] == "failed"
+    assert record["failure_reason"] == "unpack_limit"
+    assert record["warnings"] == ["Entry count limit exceeded."]
+    assert "private-name" not in repr(record["warnings"])
+
+
 @pytest.mark.parametrize(
     ("kind", "lenient_entries", "reader_fails", "limits", "expected_status", "expected_reason"),
     [

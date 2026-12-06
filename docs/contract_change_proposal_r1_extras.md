@@ -30,3 +30,15 @@ The following Findings Record formats and constraints are reflected in the schem
 ## Exit code for analysis_error
 
 The CLI exits with code 1 when `failure_reason` is `analysis_error` (an unexpected internal error, not a statement about the file). Codes 0, 2, 3 and 4 are unchanged. R3 should treat 1 as "retry once, then report 'could not analyse'".
+
+## Requests from R2 and issue #3
+
+Add the following required boolean property to the Findings Record `components` object:
+
+| Field | Type | Description |
+|---|---|---|
+| `has_notification_listener` | boolean | The app declares a notification listener service |
+
+The property is required and is not nullable, matching the other component flags. Add it to the `components.required` list.
+
+In `shared/reason_codes.json`, set `NOT_ANALYSABLE.severity_default` to `"medium"` (from `"high"`). Do not change the reason code's other fields.

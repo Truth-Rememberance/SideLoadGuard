@@ -25,6 +25,7 @@ from sg_analysis.indicators import (
     redact_tokens,
 )
 from sg_analysis.intake import validate_intake
+from sg_analysis.manifest import extract_manifest_signals
 from sg_analysis.strings import collect_strings
 
 
@@ -107,6 +108,7 @@ def _base_record(job_id: str, intake: dict, claimed_filename: str | None) -> dic
         "components": {
             "has_launcher_activity": False,
             "has_accessibility_service": False,
+            "has_notification_listener": False,
             "has_device_admin": False,
             "has_sms_receiver": False,
             "requests_install_packages": False,
@@ -144,6 +146,7 @@ def compute_features(record: dict) -> dict:
         "num_low_severity_hits": sum(hit["severity"] == "low" for hit in hits),
         "has_launcher_activity": bool(components["has_launcher_activity"]),
         "has_accessibility_service": bool(components["has_accessibility_service"]),
+        "has_notification_listener": bool(components["has_notification_listener"]),
         "has_device_admin": bool(components["has_device_admin"]),
         "has_sms_receiver": bool(components["has_sms_receiver"]),
         "requests_install_packages": bool(components["requests_install_packages"]),
@@ -211,51 +214,29 @@ def _certificate_summary(apk: APK, sanitize: Callable[[str], str]) -> tuple[dict
     }, warnings
 
 
-def _manifest_components(apk: APK, permissions: list[str]) -> tuple[dict, list[str]]:
+def _manifest_components(
+    apk: APK, permissions: list[str]
+) -> tuple[dict, list[str], dict[str, int]]:
     warnings: list[str] = []
     try:
         manifest = apk.get_android_manifest_xml()
-        android_ns = "{http://schemas.android.com/apk/res/android}"
-        main_actions = apk.get_main_activities()
-        has_launcher = bool(main_actions)
-        if not has_launcher:
-            for activity in manifest.iter("activity"):
-                for intent in activity.findall("intent-filter"):
-                    actions = {item.get(android_ns + "name") for item in intent.findall("action")}
-                    categories = {item.get(android_ns + "name") for item in intent.findall("category")}
-                    if "android.intent.action.MAIN" in actions and "android.intent.category.LAUNCHER" in categories:
-                        has_launcher = True
-                        break
+        if manifest is None:
+            raise ValueError("Manifest is unavailable.")
+        signals = extract_manifest_signals(manifest)
+    except Exception:
+        return {
+            "has_launcher_activity": False,
+            "has_accessibility_service": False,
+            "has_notification_listener": False,
+            "has_device_admin": False,
+            "has_sms_receiver": False,
+            "requests_install_packages": False,
+            "requests_overlay": False,
+            "embedded_apk_or_dex": False,
+            "dynamic_code_loading": False,
+        }, ["Component extraction failed."], {}
 
-        accessibility = any(
-            service.find("meta-data") is not None
-            and any(
-                meta.get(android_ns + "resource") in {"@string/accessibility_service_description", "@xml/accessibility_service_config"}
-                or meta.get(android_ns + "name") == "android.accessibilityservice"
-                for meta in service.findall("meta-data")
-            )
-            for service in manifest.iter("service")
-        )
-        if not accessibility:
-            accessibility = any(
-                service.get(android_ns + "name", "").lower().endswith("accessibilityservice")
-                for service in manifest.iter("service")
-            )
-
-        device_admin = False
-        for receiver in manifest.iter("receiver"):
-            for meta in receiver.findall("meta-data"):
-                if meta.get(android_ns + "resource", "").endswith("device_admin") or meta.get(android_ns + "name") == "android.app.device_admin":
-                    device_admin = True
-
-        sms_receiver = False
-        for receiver in manifest.iter("receiver"):
-            for intent in receiver.findall("intent-filter"):
-                actions = {item.get(android_ns + "name") for item in intent.findall("action")}
-                if "android.provider.Telephony.SMS_RECEIVED" in actions:
-                    sms_receiver = True
-        sms_receiver = sms_receiver or "android.permission.RECEIVE_SMS" in permissions
-
+    try:
         files = apk.get_files()
         embedded = any(
             name.lower().endswith(".apk")
@@ -265,27 +246,25 @@ def _manifest_components(apk: APK, permissions: list[str]) -> tuple[dict, list[s
         # This is intentionally limited to manifest/static archive evidence.
         dynamic = any(name.lower().endswith(".jar") for name in files)
     except Exception:
-        return {
-            "has_launcher_activity": False,
-            "has_accessibility_service": False,
-            "has_device_admin": False,
-            "has_sms_receiver": False,
-            "requests_install_packages": False,
-            "requests_overlay": False,
-            "embedded_apk_or_dex": False,
-            "dynamic_code_loading": False,
-        }, ["Component extraction failed."]
+        embedded = False
+        dynamic = False
+        warnings.append("Component extraction failed.")
 
     return {
-        "has_launcher_activity": has_launcher,
-        "has_accessibility_service": accessibility,
-        "has_device_admin": device_admin or "android.permission.BIND_DEVICE_ADMIN" in permissions,
-        "has_sms_receiver": sms_receiver,
+        "has_launcher_activity": signals["has_launcher_activity"],
+        "has_accessibility_service": signals["has_accessibility_service"],
+        "has_notification_listener": signals["has_notification_listener"],
+        "has_device_admin": signals["has_device_admin"] or "android.permission.BIND_DEVICE_ADMIN" in permissions,
+        "has_sms_receiver": signals["has_sms_receiver"] or "android.permission.RECEIVE_SMS" in permissions,
         "requests_install_packages": "android.permission.REQUEST_INSTALL_PACKAGES" in permissions,
         "requests_overlay": "android.permission.SYSTEM_ALERT_WINDOW" in permissions,
         "embedded_apk_or_dex": embedded,
         "dynamic_code_loading": dynamic,
-    }, warnings
+    }, warnings, {
+        "num_activities": signals["num_activities"],
+        "num_services": signals["num_services"],
+        "num_receivers": signals["num_receivers"],
+    }
 
 
 def _extract(apk_path: str, record: dict) -> dict:
@@ -366,7 +345,7 @@ def _extract(apk_path: str, record: dict) -> dict:
     record["permissions"]["requested"] = requested
     record["permissions"]["dangerous"] = sorted(permission for permission in requested if permission in DANGEROUS_PERMISSIONS)
 
-    components, component_warnings = _manifest_components(apk, requested)
+    components, component_warnings, manifest_counts = _manifest_components(apk, requested)
     record["components"] = components
     warnings.extend(component_warnings)
     analysis_error = analysis_error or bool(component_warnings)
@@ -428,6 +407,7 @@ def _extract(apk_path: str, record: dict) -> dict:
     # RULE EXTENSION POINT: future rule evaluation belongs after indicator extraction.
     record["warnings"] = warnings
     record["features"] = compute_features(record)
+    record["features"].update(manifest_counts)
     record["analysis_status"] = "partial" if analysis_error or cap_hit else "ok"
     if analysis_error:
         record["failure_reason"] = "analysis_error"
@@ -475,7 +455,13 @@ def _finalize_record(record: dict) -> dict:
     for field in ("urls", "domains", "ip_addresses", "cloud_endpoints", "token_hashes"):
         record["indicators"][field] = sorted(set(record["indicators"][field]))
     record["warnings"] = sorted(set(record["warnings"]))
+    computed_counts = {
+        field: record["features"][field]
+        for field in ("num_activities", "num_services", "num_receivers", "num_dex_files")
+        if field in record["features"]
+    }
     record["features"] = compute_features(record)
+    record["features"].update(computed_counts)
     return record
 
 
@@ -522,13 +508,21 @@ def analyze_apk(path: str | os.PathLike[str], job_id: str, claimed_filename: str
             reason = intake.get("failure_reason")
             if reason not in {"invalid_apk", "unpack_limit"}:
                 reason = "analysis_error"
-            warning = "Input exceeded configured limits." if reason == "unpack_limit" else "Input is not a valid APK."
+            warnings = intake.get("warnings")
+            warning = "Input is not a valid APK."
             record["analysis_status"] = "failed"
             record["failure_reason"] = reason
-            record["warnings"] = [warning]
+            record["warnings"] = list(warnings) if reason == "unpack_limit" and warnings else [warning]
             return _finalize_record(record)
 
         record["warnings"].extend(intake.get("warnings", []))
+
+        def finalize_with_intake_features(value: dict) -> dict:
+            finalized = _finalize_record(value)
+            if "num_dex_files" in intake:
+                finalized["features"]["num_dex_files"] = intake["num_dex_files"]
+            return finalized
+
         remaining_budget = max(0.0, budget - (time.monotonic() - started))
         result_queue: Queue[dict | BaseException] = Queue(maxsize=1)
 
@@ -550,7 +544,7 @@ def analyze_apk(path: str | os.PathLike[str], job_id: str, claimed_filename: str
             timeout_record["analysis_status"] = "failed"
             timeout_record["failure_reason"] = "timeout"
             timeout_record["warnings"].append("Androguard analysis exceeded the time budget.")
-            return _finalize_record(timeout_record)
+            return finalize_with_intake_features(timeout_record)
 
         try:
             outcome = result_queue.get_nowait()
@@ -562,7 +556,7 @@ def analyze_apk(path: str | os.PathLike[str], job_id: str, claimed_filename: str
             record["failure_reason"] = "analysis_error"
             record["warnings"].append("Analysis failed unexpectedly.")
             record["features"] = compute_features(record)
-            return _finalize_record(record)
-        return _finalize_record(outcome)
+            return finalize_with_intake_features(record)
+        return finalize_with_intake_features(outcome)
     except BaseException:
         return _failed_record(job_id, None, "analysis_error", "Analysis failed unexpectedly.")

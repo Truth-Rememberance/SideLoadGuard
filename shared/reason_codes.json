@@ -129,7 +129,7 @@
     "code": "NOT_ANALYSABLE",
     "en_title": "Review could not finish",
     "en_text": "A complete review could not be finished. This result is not a reassurance, and the app may still carry risk.",
-    "severity_default": "high",
+    "severity_default": "medium",
     "source": "rule"
   }
 ]

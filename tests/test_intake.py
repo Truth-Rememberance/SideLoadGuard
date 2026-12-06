@@ -24,6 +24,7 @@ def test_valid_minimal_apk_like_zip(tmp_path):
     assert result["ok"] is True
     assert result["detected_type"] == "apk"
     assert len(result["sha256"]) == 64
+    assert result["num_dex_files"] == 1
 
 
 def test_native_only_apk_without_dex_passes_with_warning(tmp_path):
@@ -37,6 +38,7 @@ def test_native_only_apk_without_dex_passes_with_warning(tmp_path):
     assert result["ok"] is True
     assert result["detected_type"] == "apk"
     assert result["warnings"] == ["No classes.dex found."]
+    assert result["num_dex_files"] == 0
 
 
 def test_zip_without_manifest_is_invalid_apk(tmp_path):
@@ -184,6 +186,8 @@ def test_zip_slip_rejected(tmp_path):
     result = validate_intake(path)
     assert result["ok"] is False
     assert result["failure_reason"] == "unpack_limit"
+    assert result["warnings"] == ["Unsafe path found in archive."]
+    assert path.name not in repr(result["warnings"])
 
 
 def test_too_many_entries_with_small_test_limit(tmp_path, monkeypatch):
@@ -195,6 +199,8 @@ def test_too_many_entries_with_small_test_limit(tmp_path, monkeypatch):
     ])
     result = validate_intake(path)
     assert result["failure_reason"] == "unpack_limit"
+    assert result["warnings"] == ["Entry count limit exceeded."]
+    assert path.name not in repr(result["warnings"])
 
 
 def test_high_compression_ratio_with_small_limit(tmp_path, monkeypatch):
@@ -205,6 +211,72 @@ def test_high_compression_ratio_with_small_limit(tmp_path, monkeypatch):
     ])
     result = validate_intake(path)
     assert result["failure_reason"] == "unpack_limit"
+    assert result["warnings"] == ["Compression ratio limit exceeded."]
+    assert path.name not in repr(result["warnings"])
+
+
+@pytest.mark.parametrize(
+    ("limit_name", "limit_value", "entries", "expected_warning"),
+    [
+        ("max_total_uncompressed_size", 5,
+         [("AndroidManifest.xml", b"<manifest/>"), ("classes.dex", b"dex")],
+         "Total unpacked size limit exceeded."),
+        ("max_path_depth", 2,
+         [("AndroidManifest.xml", b"<manifest/>"), ("lib/arm64-v8a/libfake.so", b"x")],
+         "Path depth limit exceeded."),
+    ],
+)
+def test_configured_intake_limits_have_fixed_warnings(
+    tmp_path, monkeypatch, limit_name, limit_value, entries, expected_warning
+):
+    monkeypatch.setitem(INTAKE_LIMITS, limit_name, limit_value)
+    path = write_zip(tmp_path, "sample-with-private-name.apk", entries)
+
+    result = validate_intake(path)
+
+    assert result["ok"] is False
+    assert result["failure_reason"] == "unpack_limit"
+    assert result["warnings"] == [expected_warning]
+    assert "private-name" not in repr(result["warnings"])
+    assert path.name not in repr(result["warnings"])
+
+
+def test_file_size_limit_has_fixed_warning_and_no_filename(tmp_path, monkeypatch):
+    path = write_zip(tmp_path, "sample-with-private-name.apk", [
+        ("AndroidManifest.xml", b"<manifest/>"),
+    ])
+    monkeypatch.setitem(INTAKE_LIMITS, "max_file_size", path.stat().st_size - 1)
+
+    result = validate_intake(path)
+
+    assert result["failure_reason"] == "unpack_limit"
+    assert result["warnings"] == ["File size limit exceeded."]
+    assert "private-name" not in repr(result["warnings"])
+
+
+def test_intake_collects_all_fixed_limit_warnings(tmp_path, monkeypatch):
+    monkeypatch.setitem(INTAKE_LIMITS, "max_entry_count", 1)
+    monkeypatch.setitem(INTAKE_LIMITS, "max_total_uncompressed_size", 5)
+    monkeypatch.setitem(INTAKE_LIMITS, "max_compression_ratio", 1)
+    monkeypatch.setitem(INTAKE_LIMITS, "max_path_depth", 2)
+    path = write_zip(tmp_path, "sample.apk", [
+        ("AndroidManifest.xml", b"<manifest/>"),
+        ("../private/deep/large.bin", b"A" * 100_000),
+        ("classes.dex", b"dex"),
+    ])
+
+    result = validate_intake(path)
+
+    assert result["failure_reason"] == "unpack_limit"
+    assert result["warnings"] == [
+        "Entry count limit exceeded.",
+        "Total unpacked size limit exceeded.",
+        "Compression ratio limit exceeded.",
+        "Path depth limit exceeded.",
+        "Unsafe path found in archive.",
+    ]
+    assert all("private" not in warning for warning in result["warnings"])
+    assert path.name not in repr(result["warnings"])
 
 
 def test_wrong_extension_real_zip(tmp_path):

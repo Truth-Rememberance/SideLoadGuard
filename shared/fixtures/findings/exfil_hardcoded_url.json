@@ -31,6 +31,7 @@
   "components": {
     "has_launcher_activity": true,
     "has_accessibility_service": false,
+    "has_notification_listener": false,
     "has_device_admin": false,
     "has_sms_receiver": false,
     "requests_install_packages": false,
@@ -76,6 +77,7 @@
     "num_low_severity_hits": 0,
     "has_launcher_activity": true,
     "has_accessibility_service": false,
+    "has_notification_listener": false,
     "has_device_admin": false,
     "has_sms_receiver": false,
     "requests_install_packages": false,
