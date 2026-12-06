@@ -203,6 +203,7 @@
       "required": [
         "has_launcher_activity",
         "has_accessibility_service",
+        "has_notification_listener",
         "has_device_admin",
         "has_sms_receiver",
         "requests_install_packages",
@@ -213,6 +214,7 @@
       "properties": {
         "has_launcher_activity": {"description": "Whether the app has a launcher activity.", "type": "boolean"},
         "has_accessibility_service": {"description": "Whether the app declares an accessibility service.", "type": "boolean"},
+        "has_notification_listener": {"description": "The app declares a notification listener service", "type": "boolean"},
         "has_device_admin": {"description": "Whether the app declares device administrator behavior.", "type": "boolean"},
         "has_sms_receiver": {"description": "Whether the app declares an SMS receiver.", "type": "boolean"},
         "requests_install_packages": {"description": "Whether the app requests package-install permission.", "type": "boolean"},

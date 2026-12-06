@@ -77,6 +77,11 @@ def test_fixture_validates_and_reason_codes_match(schema, reason_codes, fixture_
         assert category == hit["category"]
 
 
+def test_not_analysable_default_severity_is_medium(reason_codes):
+    entry = next(item for item in reason_codes if item["code"] == "NOT_ANALYSABLE")
+    assert entry["severity_default"] == "medium"
+
+
 @pytest.mark.parametrize("fixture_path", fixture_files(), ids=lambda path: path.name)
 def test_features_mirror_findings(fixture_path):
     with fixture_path.open("r", encoding="utf-8") as handle:
@@ -102,6 +107,7 @@ def test_features_mirror_findings(fixture_path):
     boolean_mirrors = {
         "has_launcher_activity": "has_launcher_activity",
         "has_accessibility_service": "has_accessibility_service",
+        "has_notification_listener": "has_notification_listener",
         "has_device_admin": "has_device_admin",
         "has_sms_receiver": "has_sms_receiver",
         "requests_install_packages": "requests_install_packages",
@@ -184,6 +190,21 @@ def test_negative_status_sha_rule_and_extra_field_records(schema, benign_record)
     record = copy.deepcopy(benign_record)
     record["unknown_top_level"] = "unexpected"
     assert_rejected(schema, record)
+
+
+def test_notification_listener_component_is_required_boolean(schema, benign_record):
+    record = copy.deepcopy(benign_record)
+    record["components"].pop("has_notification_listener")
+    assert_rejected(schema, record)
+
+    record = copy.deepcopy(benign_record)
+    record["components"]["has_notification_listener"] = "true"
+    assert_rejected(schema, record)
+
+    record = copy.deepcopy(benign_record)
+    record["components"]["has_notification_listener"] = True
+    record["features"]["has_notification_listener"] = True
+    Draft202012Validator(schema).validate(record)
 
 
 def test_negative_free_text_safety(schema, benign_record):
