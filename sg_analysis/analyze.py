@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import threading
+import time
 import uuid
 from pathlib import Path
 from queue import Queue
@@ -290,7 +291,7 @@ def _manifest_components(apk: APK, permissions: list[str]) -> tuple[dict, list[s
 def _extract(apk_path: str, record: dict) -> dict:
     """Run one Androguard extraction pass."""
     apk = APK(apk_path)
-    warnings: list[str] = []
+    warnings: list[str] = list(record["warnings"])
     analysis_error = False
     cap_hit = False
     token_cap_hit = False
@@ -427,7 +428,7 @@ def _extract(apk_path: str, record: dict) -> dict:
     # RULE EXTENSION POINT: future rule evaluation belongs after indicator extraction.
     record["warnings"] = warnings
     record["features"] = compute_features(record)
-    record["analysis_status"] = "partial" if warnings else "ok"
+    record["analysis_status"] = "partial" if analysis_error or cap_hit else "ok"
     if analysis_error:
         record["failure_reason"] = "analysis_error"
     elif cap_hit:
@@ -495,7 +496,26 @@ def analyze_apk(path: str | os.PathLike[str], job_id: str, claimed_filename: str
     """Analyze an APK fully and never raise to the caller."""
     try:
         source = Path(path)
-        intake = validate_intake(source)
+        budget = ANALYSIS_TIMEOUT_SECONDS if timeout_seconds is None else max(0.0, float(timeout_seconds))
+        started = time.monotonic()
+        intake_queue: Queue[dict | BaseException] = Queue(maxsize=1)
+
+        def intake_worker() -> None:
+            try:
+                intake_queue.put(validate_intake(source))
+            except BaseException as exc:
+                intake_queue.put(exc)
+
+        intake_thread = threading.Thread(target=intake_worker, daemon=True)
+        intake_thread.start()
+        intake_thread.join(budget)
+        if intake_thread.is_alive():
+            return _failed_record(job_id, claimed_filename, "timeout", "Input validation exceeded the time budget.")
+
+        intake_outcome = intake_queue.get_nowait()
+        if isinstance(intake_outcome, BaseException):
+            raise intake_outcome
+        intake = intake_outcome
         record = _base_record(job_id, intake, claimed_filename)
 
         if not intake["ok"]:
@@ -508,7 +528,8 @@ def analyze_apk(path: str | os.PathLike[str], job_id: str, claimed_filename: str
             record["warnings"] = [warning]
             return _finalize_record(record)
 
-        budget = ANALYSIS_TIMEOUT_SECONDS if timeout_seconds is None else max(0.0, float(timeout_seconds))
+        record["warnings"].extend(intake.get("warnings", []))
+        remaining_budget = max(0.0, budget - (time.monotonic() - started))
         result_queue: Queue[dict | BaseException] = Queue(maxsize=1)
 
         def worker() -> None:
@@ -521,13 +542,15 @@ def analyze_apk(path: str | os.PathLike[str], job_id: str, claimed_filename: str
         # but prevents the worker thread from delaying process shutdown.
         worker_thread = threading.Thread(target=worker, daemon=True)
         worker_thread.start()
-        worker_thread.join(budget)
+        worker_thread.join(remaining_budget)
 
         if worker_thread.is_alive():
-            record["analysis_status"] = "failed"
-            record["failure_reason"] = "timeout"
-            record["warnings"] = ["Androguard analysis exceeded the time budget."]
-            return _finalize_record(record)
+            timeout_record = _base_record(job_id, intake, claimed_filename)
+            timeout_record["warnings"].extend(intake.get("warnings", []))
+            timeout_record["analysis_status"] = "failed"
+            timeout_record["failure_reason"] = "timeout"
+            timeout_record["warnings"].append("Androguard analysis exceeded the time budget.")
+            return _finalize_record(timeout_record)
 
         try:
             outcome = result_queue.get_nowait()
@@ -535,9 +558,10 @@ def analyze_apk(path: str | os.PathLike[str], job_id: str, claimed_filename: str
             return _failed_record(job_id, claimed_filename, "analysis_error", "Analysis failed unexpectedly.")
 
         if isinstance(outcome, BaseException):
-            record["analysis_status"] = "failed"
+            record["analysis_status"] = "partial"
             record["failure_reason"] = "analysis_error"
-            record["warnings"] = ["Analysis failed unexpectedly."]
+            record["warnings"].append("Analysis failed unexpectedly.")
+            record["features"] = compute_features(record)
             return _finalize_record(record)
         return _finalize_record(outcome)
     except BaseException:

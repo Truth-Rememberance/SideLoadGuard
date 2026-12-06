@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import zipfile
 from pathlib import Path
@@ -44,6 +45,65 @@ def _safe_zip_path(name: str) -> tuple[bool, int]:
     parts = [part for part in normalized.split("/") if part not in {"", "."}]
     unsafe = absolute or ".." in parts
     return not unsafe, len(parts)
+
+
+def _validate_entries(entries: list[tuple[str, int, int]]) -> bool:
+    """Apply archive safety limits and return whether the manifest is present."""
+    if len(entries) > INTAKE_LIMITS["max_entry_count"]:
+        raise _IntakeLimit("UNPACK_LIMIT")
+
+    total_size = 0
+    has_manifest = False
+    for name, file_size, compress_size in entries:
+        safe, depth = _safe_zip_path(name)
+        if not safe:
+            raise _IntakeLimit("UNPACK_LIMIT")
+        is_android_build_metadata = name.replace("\\", "/").startswith("META-INF/com/android/build/")
+        if depth > INTAKE_LIMITS["max_path_depth"] and not is_android_build_metadata:
+            raise _IntakeLimit("UNPACK_LIMIT")
+
+        total_size += file_size
+        if total_size > INTAKE_LIMITS["max_total_uncompressed_size"]:
+            raise _IntakeLimit("UNPACK_LIMIT")
+
+        uncompressed = max(file_size, 1)
+        compressed = max(compress_size, 1)
+        if uncompressed / compressed > INTAKE_LIMITS["max_compression_ratio"]:
+            raise _IntakeLimit("UNPACK_LIMIT")
+        has_manifest = has_manifest or name == "AndroidManifest.xml"
+    return has_manifest
+
+
+def _read_lenient_entries(path: Path, expected_size: int) -> list[tuple[str, int, int]]:
+    """Read central-directory metadata with apkInspector, without extracting entries."""
+    if expected_size > INTAKE_LIMITS["max_file_size"]:
+        raise _IntakeLimit("UNPACK_LIMIT")
+
+    archive_buffer = io.BytesIO()
+    with path.open("rb") as handle:
+        if os.fstat(handle.fileno()).st_size != expected_size:
+            raise ValueError("File size changed during intake.")
+        remaining = expected_size
+        while remaining:
+            chunk = handle.read(min(1024 * 1024, remaining))
+            if not chunk:
+                raise ValueError("File changed during intake.")
+            archive_buffer.write(chunk)
+            remaining -= len(chunk)
+        if os.fstat(handle.fileno()).st_size != expected_size:
+            raise ValueError("File changed during intake.")
+
+    from apkInspector.headers import CentralDirectory, EndOfCentralDirectoryRecord
+
+    archive_buffer.seek(0)
+    eocd = EndOfCentralDirectoryRecord.parse(archive_buffer)
+    if eocd.total_number_of_central_directory_records > INTAKE_LIMITS["max_entry_count"]:
+        raise _IntakeLimit("UNPACK_LIMIT")
+    central_directory = CentralDirectory.parse(archive_buffer, eocd)
+    return [
+        (entry.filename, entry.uncompressed_size, entry.compressed_size)
+        for entry in central_directory.entries.values()
+    ]
 
 
 def validate_intake(path: str | os.PathLike[str]) -> dict:
@@ -99,41 +159,15 @@ def validate_intake(path: str | os.PathLike[str]) -> dict:
             "message": "File is not a ZIP/APK archive.",
         }
 
+    warnings: list[str] = []
     try:
         with zipfile.ZipFile(source, "r") as archive:
-            entries = archive.infolist()
-            if len(entries) > INTAKE_LIMITS["max_entry_count"]:
-                raise _IntakeLimit("UNPACK_LIMIT")
-
-            total_size = 0
-            names: list[str] = []
-            for entry in entries:
-                safe, depth = _safe_zip_path(entry.filename)
-                if not safe:
-                    raise _IntakeLimit("UNPACK_LIMIT")
-                is_android_build_metadata = (
-                    normalized := entry.filename.replace("\\", "/")
-                ).startswith("META-INF/com/android/build/")
-                if depth > INTAKE_LIMITS["max_path_depth"] and not is_android_build_metadata:
-                    raise _IntakeLimit("UNPACK_LIMIT")
-
-                total_size += entry.file_size
-                if total_size > INTAKE_LIMITS["max_total_uncompressed_size"]:
-                    raise _IntakeLimit("UNPACK_LIMIT")
-
-                uncompressed = max(entry.file_size, 1)
-                compressed = max(entry.compress_size, 1)
-                if uncompressed / compressed > INTAKE_LIMITS["max_compression_ratio"]:
-                    raise _IntakeLimit("UNPACK_LIMIT")
-                names.append(entry.filename)
-
+            entries = [
+                (entry.filename, entry.file_size, entry.compress_size)
+                for entry in archive.infolist()
+            ]
+            has_manifest = _validate_entries(entries)
             archive.testzip()
-            has_manifest = "AndroidManifest.xml" in names
-            has_dex = any(
-                name.rsplit("/", 1)[-1].lower().startswith("classes")
-                and name.rsplit("/", 1)[-1].lower().endswith(".dex")
-                for name in names
-            )
     except _IntakeLimit:
         return {
             "ok": False,
@@ -144,7 +178,32 @@ def validate_intake(path: str | os.PathLike[str]) -> dict:
             "reject_code": "UNPACK_LIMIT",
             "message": "ZIP safety limits were exceeded.",
         }
-    except (zipfile.BadZipFile, RuntimeError, OSError):
+    except zipfile.BadZipFile:
+        try:
+            entries = _read_lenient_entries(source, size_bytes)
+            has_manifest = _validate_entries(entries)
+        except _IntakeLimit:
+            return {
+                "ok": False,
+                "detected_type": "zip",
+                "sha256": sha256,
+                "size_bytes": size_bytes,
+                "failure_reason": "unpack_limit",
+                "reject_code": "UNPACK_LIMIT",
+                "message": "ZIP safety limits were exceeded.",
+            }
+        except Exception:
+            return {
+                "ok": False,
+                "detected_type": "other",
+                "sha256": sha256,
+                "size_bytes": size_bytes,
+                "failure_reason": "invalid_apk",
+                "reject_code": "NOT_AN_APK",
+                "message": "ZIP structure is invalid or truncated.",
+            }
+        warnings.append("Archive structure is damaged but readable.")
+    except (RuntimeError, OSError):
         return {
             "ok": False,
             "detected_type": "other",
@@ -155,7 +214,13 @@ def validate_intake(path: str | os.PathLike[str]) -> dict:
             "message": "ZIP structure is invalid or truncated.",
         }
 
-    if has_manifest and has_dex:
+    if has_manifest:
+        if not any(
+            name.rsplit("/", 1)[-1].lower().startswith("classes")
+            and name.rsplit("/", 1)[-1].lower().endswith(".dex")
+            for name, _, _ in entries
+        ):
+            warnings.append("No classes.dex found.")
         return {
             "ok": True,
             "detected_type": "apk",
@@ -163,6 +228,7 @@ def validate_intake(path: str | os.PathLike[str]) -> dict:
             "size_bytes": size_bytes,
             "failure_reason": None,
             "reject_code": None,
+            "warnings": warnings,
         }
 
     return {
@@ -172,7 +238,7 @@ def validate_intake(path: str | os.PathLike[str]) -> dict:
         "size_bytes": size_bytes,
         "failure_reason": "invalid_apk",
         "reject_code": "NOT_AN_APK",
-        "message": "ZIP is missing AndroidManifest.xml or classes*.dex.",
+        "message": "ZIP is missing AndroidManifest.xml.",
     }
 
 
